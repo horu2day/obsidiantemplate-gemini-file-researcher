@@ -1,16 +1,16 @@
 <%_*
 // ========================================
-// Gemini File Research RAG Template
-// Obsidian 볼트 내 파일들을 RAG로 활용하여 질문에 답변
+// Gemini File Search API RAG Template
+// Obsidian 볼트 내 파일들을 File Search로 활용하여 질문에 답변
 // ========================================
 
 // Gemini API 키 설정
 const GEMINI_API_KEY = "AIzaSyAUyWPGBkl9fxpAh1O4uIGU87I2dpgSYOg";
 
-// Gemini 모델 선택
+// Gemini 모델 선택 (File Search 지원 모델)
 const MODEL_NAME = await tp.system.suggester(
-    ["gemini-1.5-flash-latest", "gemini-1.5-pro-latest", "gemini-2.0-flash-exp"],
-    ["gemini-1.5-flash-latest", "gemini-1.5-pro-latest", "gemini-2.0-flash-exp"],
+    ["gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.0-flash-exp"],
+    ["gemini-1.5-flash", "gemini-1.5-pro", "gemini-2.0-flash-exp"],
     true,
     "사용할 Gemini 모델을 선택하세요.");
 
@@ -23,12 +23,14 @@ const user_output_option = await tp.system.suggester(
 
 const USE_CALLOUT = user_output_option === "① Callout";
 
-// RAG 모드 선택
-const rag_mode = await tp.system.suggester(
-    ["① Semantic Retrieval (고급 RAG)", "② Context Grounding (간단)"],
-    ["semantic", "context"],
+// 처리할 파일 개수 선택
+const file_limit_option = await tp.system.suggester(
+    ["최근 10개", "최근 20개", "최근 30개", "모든 파일"],
+    [10, 20, 30, 9999],
     true,
-    "RAG 방식을 선택하세요.");
+    "처리할 파일 개수를 선택하세요.");
+
+const FILE_LIMIT = file_limit_option;
 
 // 사용자 질문 입력
 const user_question = await tp.system.prompt("질문을 입력하세요");
@@ -44,11 +46,15 @@ _%>
 // ========================================
 
 // 옵시디언 볼트 내 모든 마크다운 파일 가져오기
-function getVaultMarkdownFiles() {
+function getVaultMarkdownFiles(limit = 30) {
     const files = app.vault.getMarkdownFiles();
-    // 현재 파일 제외
     const currentFile = tp.config.target_file;
-    return files.filter(f => f.path !== currentFile.path);
+
+    // 현재 파일 제외하고 수정 시간 기준으로 정렬
+    return files
+        .filter(f => f.path !== currentFile.path)
+        .sort((a, b) => b.stat.mtime - a.stat.mtime)
+        .slice(0, limit);
 }
 
 // 파일 내용 읽기
@@ -71,13 +77,18 @@ function removeFrontmatter(content) {
     return match[2];
 }
 
+// Base64 인코딩
+function toBase64(str) {
+    return btoa(unescape(encodeURIComponent(str)));
+}
+
 // ========================================
-// Semantic Retrieval API 함수들
+// Gemini File Search API 함수들
 // ========================================
 
-// 코퍼스 생성
-async function createCorpus(corpusName) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/corpora?key=${GEMINI_API_KEY}`;
+// File Search Store 생성
+async function createFileSearchStore(displayName) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/fileSearchStores?key=${GEMINI_API_KEY}`;
 
     try {
         const response = await tp.obsidian.requestUrl({
@@ -85,69 +96,82 @@ async function createCorpus(corpusName) {
             url: url,
             contentType: "application/json",
             body: JSON.stringify({
-                displayName: corpusName
+                displayName: displayName
             })
         });
 
-        return response.json.name; // corpus ID 반환
+        return response.json; // {name: "fileSearchStores/xxx", ...}
     } catch (error) {
-        console.error('코퍼스 생성 오류:', error);
+        console.error('File Search Store 생성 오류:', error);
         throw error;
     }
 }
 
-// 문서 생성 및 청크 추가
-async function createDocumentWithChunks(corpusName, documentName, chunks) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/${corpusName}/documents?key=${GEMINI_API_KEY}`;
+// Gemini Files API로 파일 업로드
+async function uploadFileToGemini(fileName, content, mimeType = "text/markdown") {
+    const url = `https://generativelanguage.googleapis.com/upload/v1beta/files?key=${GEMINI_API_KEY}`;
+
+    // 멀티파트 폼 데이터 구성
+    const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
+    const delimiter = `\r\n--${boundary}\r\n`;
+    const closeDelimiter = `\r\n--${boundary}--`;
+
+    // 메타데이터 파트
+    const metadataPart = delimiter +
+        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+        JSON.stringify({
+            file: {
+                displayName: fileName
+            }
+        });
+
+    // 파일 데이터 파트
+    const filePart = delimiter +
+        `Content-Type: ${mimeType}\r\n\r\n` +
+        content;
+
+    const requestBody = metadataPart + filePart + closeDelimiter;
 
     try {
-        const chunkData = chunks.map(chunk => ({
-            data: { stringValue: chunk.content },
-            customMetadata: chunk.metadata || []
-        }));
+        const response = await tp.obsidian.requestUrl({
+            method: "POST",
+            url: url,
+            headers: {
+                'Content-Type': `multipart/related; boundary=${boundary}`,
+                'X-Goog-Upload-Protocol': 'multipart'
+            },
+            body: requestBody
+        });
 
+        return response.json; // {file: {name: "files/xxx", ...}}
+    } catch (error) {
+        console.error(`파일 업로드 오류 (${fileName}):`, error);
+        throw error;
+    }
+}
+
+// File을 File Search Store에 추가
+async function addFileToStore(storeName, fileName) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/${storeName}/files/${fileName}?key=${GEMINI_API_KEY}`;
+
+    try {
         const response = await tp.obsidian.requestUrl({
             method: "POST",
             url: url,
             contentType: "application/json",
-            body: JSON.stringify({
-                displayName: documentName,
-                chunks: chunkData
-            })
+            body: JSON.stringify({})
         });
 
         return response.json;
     } catch (error) {
-        console.error(`문서 생성 오류 (${documentName}):`, error);
+        console.error(`Store에 파일 추가 오류 (${fileName}):`, error);
         throw error;
     }
 }
 
-// 코퍼스 쿼리 (Semantic Retrieval)
-async function queryCorpus(corpusName, query, resultsCount = 5) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/${corpusName}:query?key=${GEMINI_API_KEY}`;
-
-    try {
-        const response = await tp.obsidian.requestUrl({
-            method: "POST",
-            url: url,
-            contentType: "application/json",
-            body: JSON.stringify({
-                query: query,
-                resultsCount: resultsCount
-            })
-        });
-
-        return response.json.relevantChunks || [];
-    } catch (error) {
-        console.error('코퍼스 쿼리 오류:', error);
-        throw error;
-    }
-}
-
-// 코퍼스 삭제
-async function deleteCorpus(corpusName) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/${corpusName}?key=${GEMINI_API_KEY}`;
+// File Search Store 삭제
+async function deleteFileSearchStore(storeName) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/${storeName}?key=${GEMINI_API_KEY}&force=true`;
 
     try {
         await tp.obsidian.requestUrl({
@@ -155,147 +179,118 @@ async function deleteCorpus(corpusName) {
             url: url
         });
     } catch (error) {
-        console.error('코퍼스 삭제 오류:', error);
+        console.error('File Search Store 삭제 오류:', error);
     }
 }
 
-// ========================================
-// Context Grounding 방식 (간단한 RAG)
-// ========================================
-
-async function contextGroundingRAG(files, question) {
-    // 모든 파일 내용을 읽어서 컨텍스트로 구성
-    let contextText = "다음은 Obsidian 볼트의 노트들입니다:\n\n";
-
-    for (const file of files.slice(0, 20)) { // 최대 20개 파일로 제한
-        const content = await readFileContent(file);
-        if (content) {
-            const cleanContent = removeFrontmatter(content);
-            contextText += `\n## 📄 ${file.basename}\n파일 경로: ${file.path}\n\n${cleanContent}\n\n---\n`;
-        }
-    }
-
-    // Gemini API 호출
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${GEMINI_API_KEY}`;
-
-    const prompt = `당신은 Obsidian 볼트의 내용을 바탕으로 질문에 답변하는 AI 어시스턴트입니다.
-
-아래 제공된 노트들의 내용을 참고하여 사용자의 질문에 답변하세요.
-답변할 때는 어떤 노트에서 정보를 가져왔는지 출처를 명시해주세요.
-
-${contextText}
-
-질문: ${question}
-
-답변:`;
+// Gemini File을 삭제
+async function deleteGeminiFile(fileName) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/${fileName}?key=${GEMINI_API_KEY}`;
 
     try {
-        const response = await tp.obsidian.requestUrl({
-            method: "POST",
-            url: url,
-            contentType: "application/json",
-            body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
-                generationConfig: {
-                    temperature: 0.7,
-                    topK: 40,
-                    topP: 0.95,
-                    maxOutputTokens: 2048,
-                }
-            })
+        await tp.obsidian.requestUrl({
+            method: "DELETE",
+            url: url
         });
-
-        return response.json.candidates[0].content.parts[0].text;
     } catch (error) {
-        console.error('Context Grounding RAG 오류:', error);
-        throw error;
+        console.error(`파일 삭제 오류 (${fileName}):`, error);
     }
 }
 
 // ========================================
-// Semantic Retrieval RAG (고급)
+// File Search RAG 메인 함수
 // ========================================
 
-async function semanticRetrievalRAG(files, question) {
-    const corpusName = `ObsidianVault_${Date.now()}`;
-    let corpusId = null;
+async function fileSearchRAG(files, question) {
+    const storeName = `ObsidianVault_${Date.now()}`;
+    let store = null;
+    const uploadedFiles = [];
 
     try {
-        // 1. 코퍼스 생성
-        console.log("코퍼스 생성 중...");
-        corpusId = await createCorpus(corpusName);
-        console.log("코퍼스 생성 완료:", corpusId);
+        // 1. File Search Store 생성
+        console.log("File Search Store 생성 중...");
+        store = await createFileSearchStore(storeName);
+        console.log("Store 생성 완료:", store.name);
 
-        // 2. 각 파일을 문서로 추가
-        console.log(`${files.length}개 파일을 문서로 추가 중...`);
-        for (const file of files.slice(0, 30)) { // 최대 30개 파일로 제한
+        // 2. 각 파일을 Gemini Files API로 업로드
+        console.log(`${files.length}개 파일 업로드 중...`);
+        for (const file of files) {
             const content = await readFileContent(file);
             if (content && content.trim()) {
                 const cleanContent = removeFrontmatter(content);
 
-                // 파일을 청크로 분할 (간단한 방식: 단락별)
-                const paragraphs = cleanContent.split(/\n\n+/).filter(p => p.trim().length > 50);
+                // 파일 내용이 너무 짧으면 스킵
+                if (cleanContent.trim().length < 50) {
+                    continue;
+                }
 
-                const chunks = paragraphs.map((para, idx) => ({
-                    content: para.trim(),
-                    metadata: [
-                        { key: "file_path", stringValue: file.path },
-                        { key: "file_name", stringValue: file.basename },
-                        { key: "chunk_index", numericValue: idx }
-                    ]
-                }));
+                try {
+                    // Gemini Files API로 업로드
+                    const uploadResult = await uploadFileToGemini(
+                        file.basename,
+                        cleanContent,
+                        "text/markdown"
+                    );
 
-                if (chunks.length > 0) {
-                    await createDocumentWithChunks(corpusId, file.basename, chunks);
+                    if (uploadResult && uploadResult.file) {
+                        uploadedFiles.push({
+                            geminiFileName: uploadResult.file.name,
+                            originalPath: file.path
+                        });
+                        console.log(`업로드 완료: ${file.basename} -> ${uploadResult.file.name}`);
+                    }
+
+                    // API 레이트 리밋 방지를 위한 대기
+                    await new Promise(resolve => setTimeout(resolve, 500));
+                } catch (error) {
+                    console.error(`파일 업로드 실패 (${file.basename}):`, error);
                 }
             }
         }
 
-        console.log("문서 추가 완료");
+        console.log(`총 ${uploadedFiles.length}개 파일 업로드 완료`);
 
-        // 3. 코퍼스 쿼리하여 관련 청크 가져오기
-        console.log("관련 청크 검색 중...");
-        const relevantChunks = await queryCorpus(corpusId, question, 10);
-
-        if (!relevantChunks || relevantChunks.length === 0) {
-            throw new Error("관련 정보를 찾을 수 없습니다.");
+        if (uploadedFiles.length === 0) {
+            throw new Error("업로드된 파일이 없습니다.");
         }
 
-        // 4. 검색된 청크로 컨텍스트 구성
-        let contextText = "다음은 질문과 관련된 노트 내용입니다:\n\n";
-        relevantChunks.forEach((chunk, idx) => {
-            const metadata = chunk.chunk?.customMetadata || [];
-            const fileName = metadata.find(m => m.key === "file_name")?.stringValue || "Unknown";
-            const filePath = metadata.find(m => m.key === "file_path")?.stringValue || "";
-            const content = chunk.chunk?.data?.stringValue || "";
+        // 3. 업로드된 파일들을 File Search Store에 추가
+        console.log("File Search Store에 파일 추가 중...");
+        for (const fileInfo of uploadedFiles) {
+            try {
+                await addFileToStore(store.name, fileInfo.geminiFileName);
+                await new Promise(resolve => setTimeout(resolve, 300));
+            } catch (error) {
+                console.error(`Store에 파일 추가 실패 (${fileInfo.geminiFileName}):`, error);
+            }
+        }
 
-            contextText += `\n### [${idx + 1}] ${fileName}\n`;
-            contextText += `경로: ${filePath}\n`;
-            contextText += `내용: ${content}\n`;
-            contextText += `관련도: ${(chunk.chunkRelevanceScore || 0).toFixed(2)}\n\n`;
-        });
+        console.log("File Search Store 준비 완료");
 
-        // 5. Gemini API로 최종 답변 생성
+        // 4. File Search를 사용하여 질문에 답변
+        console.log("질문 처리 중...");
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${GEMINI_API_KEY}`;
 
         const prompt = `당신은 Obsidian 볼트의 내용을 바탕으로 질문에 답변하는 AI 어시스턴트입니다.
 
-아래는 시맨틱 검색을 통해 찾은 관련 노트 내용입니다:
+업로드된 파일들의 내용을 검색하여 사용자의 질문에 답변하세요.
+답변할 때는 어떤 파일에서 정보를 가져왔는지 출처를 명시해주세요.
 
-${contextText}
-
-이 정보를 바탕으로 다음 질문에 답변하세요. 답변 시 어떤 노트를 참고했는지 명시해주세요.
-
-질문: ${question}
-
-답변:`;
+질문: ${question}`;
 
         const response = await tp.obsidian.requestUrl({
             method: "POST",
             url: url,
             contentType: "application/json",
             body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
+                contents: [{
+                    parts: [{ text: prompt }]
+                }],
+                tools: [{
+                    fileSearch: {
+                        fileSearchStoreNames: [store.name]
+                    }
+                }],
                 generationConfig: {
                     temperature: 0.7,
                     topK: 40,
@@ -308,14 +303,32 @@ ${contextText}
         return response.json.candidates[0].content.parts[0].text;
 
     } catch (error) {
-        console.error('Semantic Retrieval RAG 오류:', error);
+        console.error('File Search RAG 오류:', error);
         throw error;
     } finally {
-        // 6. 코퍼스 삭제 (정리)
-        if (corpusId) {
-            console.log("코퍼스 삭제 중...");
-            await deleteCorpus(corpusId);
+        // 5. 정리: Store 및 업로드된 파일 삭제
+        console.log("정리 작업 시작...");
+
+        if (store) {
+            try {
+                await deleteFileSearchStore(store.name);
+                console.log("Store 삭제 완료");
+            } catch (error) {
+                console.error("Store 삭제 실패:", error);
+            }
         }
+
+        // 업로드된 파일들 삭제
+        for (const fileInfo of uploadedFiles) {
+            try {
+                await deleteGeminiFile(fileInfo.geminiFileName);
+                await new Promise(resolve => setTimeout(resolve, 200));
+            } catch (error) {
+                console.error(`파일 삭제 실패 (${fileInfo.geminiFileName}):`, error);
+            }
+        }
+
+        console.log("정리 완료");
     }
 }
 
@@ -344,7 +357,7 @@ async function updateFileContent(file, question, response) {
         let newContent;
         if (USE_CALLOUT) {
             const timestamp = new Date().toLocaleString('ko-KR');
-            const calloutContent = `> [!ai]- 🤖 ${MODEL_NAME} RAG 답변 (${timestamp})
+            const calloutContent = `> [!ai]- 🔍 ${MODEL_NAME} File Search 답변 (${timestamp})
 > **질문:** ${question}
 >
 > **답변:**
@@ -359,7 +372,7 @@ ${response.split('\n').map(line => `> ${line}`).join('\n')}
             }
         } else {
             const timestamp = new Date().toLocaleString('ko-KR');
-            const markdownResponse = `\n----\n## 🤖 ${MODEL_NAME} RAG 답변\n\n**질문:** ${question}\n\n**답변 시각:** ${timestamp}\n\n${response}\n\n----\n`;
+            const markdownResponse = `\n----\n## 🔍 ${MODEL_NAME} File Search 답변\n\n**질문:** ${question}\n\n**답변 시각:** ${timestamp}\n\n${response}\n\n----\n`;
 
             if (frontmatter) {
                 newContent = `---\n${frontmatter}\n---\n\n${markdownResponse}${content.trimStart()}`;
@@ -383,9 +396,9 @@ ${response.split('\n').map(line => `> ${line}`).join('\n')}
 const file = tp.config.target_file;
 
 try {
-    // 볼트 내 모든 마크다운 파일 가져오기
+    // 볼트 내 마크다운 파일 가져오기
     console.log("볼트 파일 검색 중...");
-    const vaultFiles = getVaultMarkdownFiles();
+    const vaultFiles = getVaultMarkdownFiles(FILE_LIMIT);
 
     if (vaultFiles.length === 0) {
         throw new Error("볼트에 다른 마크다운 파일이 없습니다.");
@@ -393,31 +406,24 @@ try {
 
     console.log(`${vaultFiles.length}개의 파일을 찾았습니다.`);
 
-    let response;
-
-    // 선택한 RAG 모드에 따라 실행
-    if (rag_mode === "semantic") {
-        console.log("Semantic Retrieval RAG 실행 중...");
-        response = await semanticRetrievalRAG(vaultFiles, user_question);
-    } else {
-        console.log("Context Grounding RAG 실행 중...");
-        response = await contextGroundingRAG(vaultFiles, user_question);
-    }
+    // File Search RAG 실행
+    console.log("File Search RAG 실행 중...");
+    const response = await fileSearchRAG(vaultFiles, user_question);
 
     if (!response) {
-        throw new Error('RAG 실행 실패');
+        throw new Error('File Search RAG 실행 실패');
     }
 
     // 결과를 현재 파일에 추가
     await updateFileContent(file, user_question, response);
 
-    console.log("✅ RAG 답변이 성공적으로 추가되었습니다.");
+    console.log("✅ File Search 답변이 성공적으로 추가되었습니다.");
 
 } catch (error) {
     console.error('❌ 메인 실행 중 오류 발생:', error);
 
     // 에러 메시지를 파일에 추가
-    const errorMessage = `> [!error] RAG 실행 오류\n> ${error.message}\n\n`;
+    const errorMessage = `> [!error] File Search RAG 실행 오류\n> ${error.message}\n> \n> 자세한 내용은 개발자 콘솔을 확인하세요.\n\n`;
     const currentContent = await app.vault.read(file);
     await app.vault.modify(file, errorMessage + currentContent);
 }
